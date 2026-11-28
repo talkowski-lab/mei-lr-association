@@ -29,7 +29,14 @@ ref_sva_length_df <- ref_sva_length_df_raw %>%
   mutate(length_hexamer = if_else(length_hexamer < 10, 0, length_hexamer)) %>%
   mutate(length_VNTR = if_else(length_VNTR < 40, 0, length_VNTR))
 
-ref_sva_repeat_summary <- read_delim(argv$ref_sva_repeat_summary_table) %>%
+# Parquet (PAR1 magic bytes) when concatenated with FileType = "parquet".
+ref_sva_repeat_summary_path <- argv$ref_sva_repeat_summary_table
+ref_sva_repeat_summary <- if (identical(readBin(ref_sva_repeat_summary_path, "raw", 4), charToRaw("PAR1"))) {
+  arrow::read_parquet(ref_sva_repeat_summary_path)
+} else {
+  read_delim(ref_sva_repeat_summary_path)
+}
+ref_sva_repeat_summary <- ref_sva_repeat_summary %>%
   mutate(indiv = as.character(indiv))
 
 ref_sva_length_lps_df <- ref_sva_repeat_summary %>%

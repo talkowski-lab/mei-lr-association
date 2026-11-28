@@ -38,7 +38,14 @@ nrMEI_gt_tidy <- read_delim(argv$nrMEI_gt_table) %>%
 nrMEI_sva_lengths <- read_delim(argv$nrMEI_sva_length) %>%
   dplyr::rename(fastaheader = ID)
 
-nrMEI_repeat_summary <- read_delim(argv$nrMEI_sva_repeat_summary) %>%
+# Parquet (PAR1 magic bytes) when concatenated with FileType = "parquet".
+nrMEI_repeat_summary_path <- argv$nrMEI_sva_repeat_summary
+nrMEI_repeat_summary <- if (identical(readBin(nrMEI_repeat_summary_path, "raw", 4), charToRaw("PAR1"))) {
+  arrow::read_parquet(nrMEI_repeat_summary_path)
+} else {
+  read_delim(nrMEI_repeat_summary_path)
+}
+nrMEI_repeat_summary <- nrMEI_repeat_summary %>%
   dplyr::rename(fastaheader = ID)
 
 rMEI_length_by_indiv <- read_delim(argv$rMEI_sva_length_indiv) %>%
