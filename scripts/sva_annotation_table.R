@@ -25,7 +25,7 @@
 ##   5. SVA table: loci, class, subfamily, orientation, repeat lengths; and the
 ##      polymorphic Alu / L1 insertions, collapsed the same way
 ##   6. Gene-derived tracks (bedtools)
-##   7. Replication timing and fork-directionality tracks
+##   7. Replication timing, fork-directionality and Alu / L1 density tracks
 ##   8. Annotations
 ##   9. Allele counts and frequencies
 ##  10. Structural class from the MEI structural catalog
@@ -93,6 +93,9 @@ ARGS <- list(
   rfd_hg19_bigwig = c("https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM5814nnn/GSM5814025/suppl/GSM5814025_Hela_S3_all_cutadapt_sort_delDupl_merge_hmm_RFD_cutoff10_bs1kb_sort.bw", "Published hg19 RFD, lifted to hg38"),
   liftover_chain = c("https://hgdownload.soe.ucsc.edu/goldenPath/hg19/liftOver/hg19ToHg38.over.chain.gz", "hg19 -> hg38 chain"),
   rfd_bin = c("10000", "RFD bin size when built from OK-seq coverage"),
+  ## Alu / L1 density
+  rmsk = c("https://hgdownload.soe.ucsc.edu/goldenPath/hg38/database/rmsk.txt.gz", "UCSC RepeatMasker table (rmsk.txt[.gz])"),
+  repeat_density_window = c("10000", "Window (bp) for the Alu / L1 density tracks"),
   rfd_flip = c("false", "Invert the RFD polarity"),
   rfd_min_abs = c("0.1", "|RFD| below this is ambiguous"),
   ucsc_exe_base = c("https://hgdownload.soe.ucsc.edu/admin/exe/linux.x86_64", "UCSC binaries"),
@@ -1462,6 +1465,47 @@ if (is.null(rfd_path)) {
 }
 if (!is.na(rfd_provenance)) cat("RFD provenance:", rfd_provenance, "\n")
 
+## Alu and L1 density: the fraction of each --repeat-density-window window
+## covered by RepeatMasker SINE/Alu or LINE/L1, hits merged first so a base
+## counts once. Polymorphic Alu / L1 insertions are not in the reference, so
+## none counts toward its own density; RepeatMasker calls a fixed SVA's
+## Alu-like region SVA, so SVAs do not inflate Alu density either.
+rmsk_path <- fetch(params$rmsk, "rmsk")
+bt <- which_tool("bedtools")
+if (!is.null(rmsk_path) && !is.null(bt)) {
+  LOG("Alu / L1 density")
+  density_window <- p_int(params$repeat_density_window)
+  ## rmsk.txt: columns 6-8 are the locus, 12 the repeat class, 13 its family
+  rmsk <- as_tibble(fread_any(rmsk_path, header = FALSE, select = c(6, 7, 8, 12, 13), showProgress = FALSE,
+                              col.names = c("chrom", "start", "end", "rep_class", "rep_family"))) %>%
+    filter(chrom %in% genome$chrom)
+  write_tsv(genome[, .(chrom, size = sprintf("%.0f", size))], work_file("density_genome.txt"), col.names = FALSE)
+  run_tool(bt, c("makewindows", "-g", work_file("density_genome.txt"), "-w", density_window),
+           stdout = work_file("density_windows.bed"))
+  density_tracks <- list(alu_density = c(rep_class = "SINE", rep_family = "Alu"),
+                         l1_density = c(rep_class = "LINE", rep_family = "L1"))
+  for (nm in names(density_tracks)) {
+    write_tsv(rmsk %>%
+                filter(rep_class == density_tracks[[nm]][["rep_class"]], rep_family == density_tracks[[nm]][["rep_family"]]) %>%
+                select(chrom, start, end) %>%
+                arrange(chrom, start),
+              work_file(paste0(nm, "_hits.bed")), col.names = FALSE)
+    run_tool(bt, c("merge", "-i", work_file(paste0(nm, "_hits.bed"))), stdout = work_file(paste0(nm, "_merged.bed")))
+    run_tool(bt, c("coverage", "-a", work_file("density_windows.bed"), "-b", work_file(paste0(nm, "_merged.bed"))),
+             stdout = work_file(paste0(nm, "_coverage.txt")))
+    ## bedtools coverage: window, then hits, bases covered, window length, fraction covered
+    track <- fread(work_file(paste0(nm, "_coverage.txt")), header = FALSE, select = c(1, 2, 3, 7),
+                   col.names = c("chrom", "start", "end", "value"))
+    track_path <- out_path(sprintf("%s_%dkb", nm, density_window %/% 1000), "bedgraph")
+    write_tsv(track, track_path, col.names = FALSE)
+    IN$numeric[[nm]] <- track_path
+    cat(sprintf("%s: %d windows of %d bp, mean coverage %.3f -> %s\n", nm, nrow(track), density_window,
+                mean(track$value), track_path))
+  }
+} else {
+  cat("No --rmsk (or no bedtools), so there are no Alu / L1 density annotations.\n")
+}
+
 ## ==== 8. Annotations ================================================================
 LOG("building annotations")
 anns <- list()
@@ -1686,8 +1730,9 @@ if (nrow(OTHER)) {
 ## MEI bed's ID, then by position; an SVA spanning several catalog variants takes
 ## the modal structure and majority flags, each variant weighted by the
 ## haplotypes carrying it (as the catalog rolls sequences up). structure_group
-## takes transduction first, because a transduced element can also be
-## full-length or truncated. catalog_subfamily is the weighted modal catalog
+## is about the element's own length only (full-length / truncated / other);
+## a transduction can come with either and is the separate has_transduction.
+## catalog_subfamily is the weighted modal catalog
 ## subfamily: the catalog recognises SVA_F1 by its MAST2 exon 1, which the MEI
 ## bed's labels (RepeatMasker has no F1 consensus) call SVA_F or SVA_E.
 catalog_structure <- function(path, mei_bed, catalog_families = "SVA", id_fmt = "SVA_MEI_cl%05d") {
@@ -1750,8 +1795,7 @@ catalog_structure <- function(path, mei_bed, catalog_families = "SVA", id_fmt = 
               has_transduction = majority(three_prime_transduction | five_prime_transduction, w),
               n_catalog_variants = n(),
               .groups = "drop") %>%
-    mutate(structure_group = case_when(has_transduction ~ "transduction",
-                                       is_full_length ~ "full_length",
+    mutate(structure_group = case_when(is_full_length ~ "full_length",
                                        is_truncated ~ "truncated",
                                        TRUE ~ "other"))
 }
