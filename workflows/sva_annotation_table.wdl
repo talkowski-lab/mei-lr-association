@@ -51,6 +51,8 @@ workflow SVAAnnotationTable {
         File? OkseqCrick
         ## Prebuilt replication timing; without it RT is built from 4DN Repli-seq
         File? RepliseqBedgraph
+        ## UCSC RepeatMasker rmsk.txt[.gz] for the Alu / L1 density tracks; without it UCSC's hg38 copy is downloaded
+        File? Rmsk
         String Prefix = "sva"
         ## Any other scripts/sva_annotation_table.R option, e.g. "--flanks 10000,2000 --rfd-flip true"
         String ExtraArgs = ""
@@ -87,6 +89,7 @@ workflow SVAAnnotationTable {
             OkseqWatson = OkseqWatson,
             OkseqCrick = OkseqCrick,
             RepliseqBedgraph = RepliseqBedgraph,
+            Rmsk = Rmsk,
             Prefix = Prefix,
             ExtraArgs = ExtraArgs,
             ImageTag = ImageTag,
@@ -140,6 +143,8 @@ task BuildAnnotationTable {
         File? OkseqWatson
         File? OkseqCrick
         File? RepliseqBedgraph
+        ## UCSC RepeatMasker rmsk.txt[.gz] for the Alu / L1 density tracks; without it UCSC's hg38 copy is downloaded
+        File? Rmsk
         String Prefix = "sva"
         String ExtraArgs = ""
         String ImageTag = "latest"
@@ -176,6 +181,7 @@ task BuildAnnotationTable {
             ~{"--okseq-watson " + OkseqWatson} \
             ~{"--okseq-crick " + OkseqCrick} \
             ~{"--repliseq-bigwig " + RepliseqBedgraph} \
+            ~{"--rmsk " + Rmsk} \
             --outdir . \
             --prefix ~{Prefix} \
             ~{ExtraArgs}
