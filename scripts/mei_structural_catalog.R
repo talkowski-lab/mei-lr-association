@@ -51,8 +51,8 @@ ARGS <- list(
   max_3p_missing = c("Alu=20,L1=50,SVA=50", "Consensus bp missing at the 3' end before calling 3' truncation, per family"),
   min_transduction = c("30", "Minimum unique bp for a transduction"),
   f1_min_mast2_bp = c("60", "MAST2 exon 1 bp in front of an SVA that make it SVA_F1 (MAST2 then counts as element, not 5' transduction)"),
+  sva_alu_like_cons = c("57-430", "RepeatMasker SVA consensus span of the Alu-like domain: an Alu hit right in front of an SVA hit missing >= 30 bp of it is the element's own (mislabelled) Alu-like domain"),
   sva_hexamer_cons_bp = c("80", "SVA consensus bp covered by its leading hexamer: an SVA hit starting within it, with hexamer directly in front, is not 5' truncated"),
-  max_transduction_masked = c("0.5", "Maximum repeat-masked fraction of a transduced segment"),
   min_orphan = c("100", "Minimum unique bp for an orphan-transduction candidate"),
   min_polya = c("8", "Minimum poly(A) length"),
   polya_min_frac = c("0.8", "Minimum A fraction of a poly(A) segment"),
@@ -111,7 +111,6 @@ opt <- list(
   max_5p_missing = per_family(params$max_5p_missing),
   max_3p_missing = per_family(params$max_3p_missing),
   min_transduction = as.integer(params$min_transduction),
-  max_transduction_masked = as.numeric(params$max_transduction_masked),
   min_orphan = as.integer(params$min_orphan),
   min_polya = as.integer(params$min_polya),
   polya_min_frac = as.numeric(params$polya_min_frac),
@@ -122,6 +121,7 @@ opt <- list(
   min_internal_gap = as.integer(params$min_internal_gap),
   min_segment = as.integer(params$min_segment),
   sva_hexamer_cons_bp = as.integer(params$sva_hexamer_cons_bp),
+  sva_alu_like_cons = as.integer(stri_split_fixed(params$sva_alu_like_cons, "-")[[1]]),
   f1_min_mast2_bp = as.integer(params$f1_min_mast2_bp),
   min_mapq = as.integer(params$min_mapq),
   min_identity = as.numeric(params$min_identity),
@@ -422,6 +422,23 @@ calls <- to_classify %>%
               summarise(te_start = min(query_start) - 1L), by = "id") %>%
   mutate(has_main = !is.na(te_end))
 
+## An Alu hit ending where an SVA's first hit begins is the element's own
+## Alu-like domain under another label when that hit starts past the domain
+## (e.g. at the VNTR), and then counts as element. When the SVA hit already
+## covers the domain, an Alu in front is outside the element: transduced.
+alu_like_domain <- opt$sva_alu_like_cons
+alu_like_hits <- other_hits %>%
+  filter(stri_detect_regex(repeat_class, "^SINE/Alu")) %>%
+  inner_join(calls %>% filter(family == "SVA", has_main) %>% select(id, sense_start, cons_start), by = "id") %>%
+  filter(query_start - 1L < sense_start, abs(query_end - sense_start) <= 20L,
+         pmin(cons_start - 1L, alu_like_domain[2]) - alu_like_domain[1] + 1L >= 30L) %>%
+  group_by(id) %>%
+  summarise(alu_like_start = min(query_start) - 1L, alu_like_absorbed_bp = sum(query_len))
+calls <- calls %>%
+  left_join(alu_like_hits, by = "id") %>%
+  mutate(te_start = if_else(is.na(alu_like_start), te_start, pmin(te_start, alu_like_start)),
+         alu_like_absorbed_bp = coalesce(alu_like_absorbed_bp, 0L))
+
 ## RepeatMasker often leaves the outer copies of the SVA hexamer unannotated or
 ## calls them CT-rich low complexity, so the element would start partway into
 ## the array and the rest would be called a 5' transduction. The start is moved
@@ -503,12 +520,14 @@ SPLIT_3P_RE <- "_(3end|orf2)$"
 calls <- calls %>%
   mutate(max5 = unname(max_5p_missing[family]), max3 = unname(max_3p_missing[family]),
          hex_before_bp = if_else(family == "SVA" & has_main & !sva_f1 & !id %in% inverted_core$id,
-                                 pmax(0L, sense_start - te_start), 0L),
+                                 pmax(0L, coalesce(alu_like_start, sense_start) - te_start), 0L),
          five_prime_missing_rm = cons_start - 1L,
+         ## an absorbed Alu-like domain covers the consensus from its start on
+         missing_before_domain = if_else(alu_like_absorbed_bp > 0L, alu_like_domain[1] - 1L, five_prime_missing_rm),
          five_prime_missing = case_when(
            sva_f1 ~ pmax(0L, mast2_exon_start - MAST2_F1_START),
-           (hex_before_bp >= 12L & five_prime_missing_rm <= opt$sva_hexamer_cons_bp) %in% TRUE ~ pmax(0L, five_prime_missing_rm - hex_before_bp),
-           TRUE ~ five_prime_missing_rm),
+           (hex_before_bp >= 12L & missing_before_domain <= opt$sva_hexamer_cons_bp) %in% TRUE ~ pmax(0L, missing_before_domain - hex_before_bp),
+           TRUE ~ missing_before_domain),
          five_prime_truncated = has_main & (stri_detect_regex(five_hit, SPLIT_3P_RE, case_insensitive = TRUE) |
                                               five_prime_missing > max5),
          retained_cons_frac = pmin(1, retained / cons_len),
@@ -624,6 +643,13 @@ calls <- calls %>%
          internal_polyA = has_main & !is.na(first_s) & terminal_polyA & first_e < term_s)
 
 ## ---- Classification: transductions and orphans (Fig. 2 d/f/h) -----------------------
+## Everything outside the element's boundaries (beyond the TSD margin, before
+## the terminal poly(A), at least min_transduction bp) is transduced, whatever
+## it is made of: a source's flank is often itself repeat (the chr10 SVA_F1
+## master's offspring carry its flanking Alu at both ends). Repeat content is
+## reported (tdx3/tdx5_masked_frac), not used as a filter; keeping element
+## sequence out is the job of the boundary calls above. The 5' partner of an
+## snRNA chimera is a template-switch product, not transduced sequence.
 
 ## Fraction of each interval [s, e) (0-based) covered by hits (query_start..query_end, 1-based).
 masked_frac <- function(intervals, hits) {
@@ -662,7 +688,7 @@ trim_simple <- function(intervals) {
   intervals
 }
 
-## 3' transduction: unique sequence between the element (or its first, internal
+## 3' transduction: sequence between the element (or its first, internal
 ## poly(A)) and the terminal poly(A)
 candidates_3p <- calls %>%
   filter(has_main, terminal_polyA) %>%
@@ -678,7 +704,7 @@ long_3p$masked <- masked_frac(long_3p, nontail_hits)
 calls <- calls %>%
   left_join(candidates_3p %>% rename(c3_s = s, c3_e = e, c3_trimmed = trimmed_bp), by = "id") %>%
   left_join(long_3p %>% select(id, tdx3_masked_frac = masked), by = "id") %>%
-  mutate(three_prime_transduction = !is.na(tdx3_masked_frac) & tdx3_masked_frac <= opt$max_transduction_masked,
+  mutate(three_prime_transduction = id %in% long_3p$id,
          tdx3_start = if_else(three_prime_transduction, c3_s, NA_integer_),
          tdx3_end = if_else(three_prime_transduction, c3_e, NA_integer_),
          tdx3_len = tdx3_end - tdx3_start,
@@ -714,7 +740,7 @@ calls <- calls %>%
   left_join(candidates_5p %>% select(id, tdx5_masked_frac = masked), by = "id") %>%
   mutate(is_candidate_5p = id %in% candidates_5p$id,
          tdx5_t_rich_head = if_else(is_candidate_5p, stri_count_fixed(stri_sub(sense, 1, 20), "T") / 20 >= 0.8, NA),
-         foreign_5p = (is_candidate_5p & tdx5_masked_frac <= opt$max_transduction_masked & !tdx5_t_rich_head) %in% TRUE,
+         foreign_5p = (is_candidate_5p & !tdx5_t_rich_head & !snRNA_chimera) %in% TRUE,
          exon_trapping_candidate = foreign_5p & five_prime_truncated & !five_prime_inversion & !sva_f1,
          five_prime_transduction = foreign_5p & !exon_trapping_candidate,
          tdx5_junction_dinuc = if_else(exon_trapping_candidate, stri_sub(sense, pmax(1L, te_start - 1L), te_start), NA_character_),
@@ -743,14 +769,15 @@ calls <- calls %>%
          premature_polyadenylation = three_prime_truncated & !internal_priming & !is.na(after_s) & pas_upstream_of_tail %in% TRUE,
          full_length = has_main & !five_prime_truncated & !five_prime_inversion & !three_prime_truncated) %>%
   select(-element_end_20, -pas_anchor)
-structure_parts <- map(STRUCTURE_FLAGS, ~ if_else(calls[[.x]] %in% TRUE, .x, NA_character_))
+structure_parts <- map(c("full_length", STRUCTURE_FLAGS), ~ if_else(calls[[.x]] %in% TRUE, .x, NA_character_))
 structure_parts <- c(structure_parts, list(if_else(calls$has_main & !calls$terminal_polyA, "no_terminal_polyA", NA_character_)))
 calls <- calls %>%
   mutate(structure = pmap_chr(structure_parts, function(...) paste(na.omit(c(...)), collapse = "+")),
-         structure = case_when(!has_main ~ "no_element", structure == "" ~ "full_length_canonical", TRUE ~ structure),
+         structure = case_when(!has_main ~ "no_element", structure %in% c("", "full_length") ~ "full_length_canonical", TRUE ~ structure),
          tdx3_seq = if_else(!is.na(tdx3_len), stri_sub(sense, tdx3_start + 1L, tdx3_end), NA_character_),
          tdx5_seq = if_else(five_prime_transduction | exon_trapping_candidate, stri_sub(sense, tdx5_start + 1L, tdx5_end), NA_character_)) %>%
-  select(-max5, -max3, -tail_search_from, -term_s, -term_e, -first_s, -first_e, -after_s, -sense, -five_cend)
+  select(-max5, -max3, -tail_search_from, -term_s, -term_e, -first_s, -first_e, -after_s, -sense, -five_cend,
+         -alu_like_start, -missing_before_domain)
 
 ## ---- Per-sequence table -------------------------------------------------------------
 
