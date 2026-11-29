@@ -19,7 +19,7 @@ argv <- arg_parser("Combine reference and non-reference MEI SVA length data into
   add_argument("--rMEI-sva-length-indiv", help = "Per-individual reference MEI SVA repeat length table") %>%
   add_argument("--rMEI-sva-length-lps-indiv", help = "Per-individual reference MEI SVA LPS length table") %>%
   add_argument("--refSVA-length-table", help = "Reference SVA repeat length table (tidy, per haplotype)") %>%
-  add_argument("--refSVA-bed", help = "BED of reference SVA loci (chrom, start, end, subfamily, strand, score, sva_id)") %>%
+  add_argument("--refSVA-bed", help = "BED of reference SVA loci, with a header naming #chrom, start, end and sva_id") %>%
   add_argument("--n-haplotypes-nrMEI", help = "Total haplotype count (2x diploid samples) for the nrMEI cohort, used as the allele-frequency denominator", default = 12680) %>%
   add_argument("--n-haplotypes-rMEI", help = "Total haplotype count (2x diploid samples) for the rMEI cohort, used as the allele-frequency denominator", default = 12387) %>%
   add_argument("--min-hexamer-length", help = "Hexamer repeat lengths below this are treated as absent (set to 0)", default = 10) %>%
@@ -57,7 +57,9 @@ rMEI_length_lps_by_indiv <- read_delim(argv$rMEI_sva_length_lps_indiv) %>%
 refSVA_length_tidy <- read_delim(argv$refSVA_length_table) %>%
   mutate(indiv = as.character(indiv))
 
-ref_sva_bed <- read_delim(argv$refSVA_bed, col_names = c("chrom", "start", "end", "subfamily", "strand", "score", "sva_id"))
+ref_sva_bed <- read_delim(argv$refSVA_bed) %>%
+  dplyr::rename(chrom = `#chrom`) %>%
+  select(chrom, start, end, sva_id)
 
 
 ## ---- nrMEI: attach repeat lengths, split by haplotype ---------------------

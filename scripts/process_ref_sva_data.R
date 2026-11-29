@@ -10,7 +10,7 @@ argv <- arg_parser("Process reference SVAs to incorporate filters and export MED
   add_argument("--ref-sva-length-table", "table with reference SVA lengths") %>%
   add_argument("--ref-sva-repeat-summary-table", "repeat summary table from ParseLongestPureSegment (longest pure segment lengths, purity, homogeneity, entropy)") %>%
   add_argument("--ref-sva-flag-table", "table with SVA reference flags") %>%
-  add_argument("--ref-sva-bed", "bed file with locations of reference SVAs") %>%
+  add_argument("--ref-sva-bed", "bed file with locations of reference SVAs, with a header naming #chrom, start, end, sva_id and subfamily") %>%
   add_argument("--sv-vcf", "URI of vcf with SVs (importantly deletions)") %>%
   add_argument("--l1meaid-table", "INTACT MEI output containing rMEI information") %>%
   parse_args()
@@ -76,7 +76,9 @@ ref_sva_flag_perindiv <- ref_sva_flags_h1 %>%
   )) %>%
   select(-filter1, -filter2)
 
-ref_sva_bed <- read_delim(argv$ref_sva_bed, col_names=c("chrom", "start", "end", "subfamily", "strand", "score", "sva_id"))
+ref_sva_bed <- read_delim(argv$ref_sva_bed) %>%
+  dplyr::rename(chrom = `#chrom`) %>%
+  select(chrom, start, end, sva_id, subfamily)
 
 vcf_url <- argv$sv_vcf
 
